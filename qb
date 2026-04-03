@@ -1,0 +1,460 @@
+// ============================================================
+//  QBO AUTO-UPDATE SCRIPT v4.1 — FIXED
+//  FIXES:
+//  1. getAccountIdByName now returns AccountType + AccountSubType
+//  2. Payment: DepositToAccountRef sets even if not pre-existing
+//  3. Payment: Account validated — only Bank/CreditCard allowed
+//  4. Warning toast if wrong account type used for Payment
+// ============================================================
+
+var QBO_CLIENT_ID     = "ABc87fzTu6nkWodf2Rm0DTf9idhiGjNJDnQy5Joyws7w54Io1A";
+var QBO_CLIENT_SECRET = "wfJt1g81BNyP8scevKgKVHqwjf1eFnICnUyNr1vj";
+var QBO_REALM_ID      = "123146344350169";
+var QBO_REFRESH_TOKEN = "RT1-65-H0-1783920036hjx99cpt9dw52odeszsg";
+var QBO_BASE_URL      = "https://sandbox-quickbooks.api.intuit.com/v3/company/" + QBO_REALM_ID;
+var QBO_TOKEN_URL     = "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer";
+var QBO_SHEET         = "NEW Consolidated QBO Transactions";
+var DASH_SHEET        = "Reconciliation Dashboard";
+
+// ============================================================
+// RUN ONCE — Save credentials
+// ============================================================
+function fixCredentials() {
+  PropertiesService.getScriptProperties().setProperties({
+    "QBO_CLIENT_ID":            "ABc87fzTu6nkWodf2Rm0DTf9idhiGjNJDnQy5Joyws7w54Io1A",
+    "QBO_CLIENT_SECRET":        "wfJt1g81BNyP8scevKgKVHqwjf1eFnICnUyNr1vj",
+    "QBO_REFRESH_TOKEN_STORED": "RT1-65-H0-1783920036hjx99cpt9dw52odeszsg",
+    "QBO_ACCESS_TOKEN":         "",
+    "QBO_TOKEN_EXPIRY":         "0"
+  });
+  SpreadsheetApp.getActiveSpreadsheet().toast("✅ Credentials saved!", "Done", 8);
+}
+
+// ============================================================
+// TOKEN MANAGEMENT
+// ============================================================
+function getQBOAccessToken() {
+  var props       = PropertiesService.getScriptProperties();
+  var storedToken = props.getProperty("QBO_ACCESS_TOKEN");
+  var tokenExpiry = props.getProperty("QBO_TOKEN_EXPIRY");
+  var now         = new Date().getTime();
+  if (storedToken && tokenExpiry && now < (parseInt(tokenExpiry) - 300000)) return storedToken;
+  var refreshToken = props.getProperty("QBO_REFRESH_TOKEN_STORED") || QBO_REFRESH_TOKEN;
+  var clientId     = props.getProperty("QBO_CLIENT_ID")            || QBO_CLIENT_ID;
+  var clientSecret = props.getProperty("QBO_CLIENT_SECRET")        || QBO_CLIENT_SECRET;
+  var creds = Utilities.base64Encode(clientId.trim() + ":" + clientSecret.trim());
+  var resp = UrlFetchApp.fetch(QBO_TOKEN_URL, {
+    method: "POST",
+    headers: {"Authorization":"Basic "+creds,"Content-Type":"application/x-www-form-urlencoded","Accept":"application/json"},
+    payload: "grant_type=refresh_token&refresh_token=" + refreshToken.trim(),
+    muteHttpExceptions: true
+  });
+  var data = JSON.parse(resp.getContentText());
+  if (data.access_token) {
+    props.setProperty("QBO_ACCESS_TOKEN",         data.access_token);
+    props.setProperty("QBO_TOKEN_EXPIRY",         String(now + data.expires_in * 1000));
+    if (data.refresh_token) props.setProperty("QBO_REFRESH_TOKEN_STORED", data.refresh_token);
+    Logger.log("✅ Token obtained.");
+    return data.access_token;
+  }
+  throw new Error("Token error: " + resp.getContentText());
+}
+
+function setupQBOToken() {
+  var props = PropertiesService.getScriptProperties();
+  props.setProperty("QBO_REFRESH_TOKEN_STORED", QBO_REFRESH_TOKEN);
+  props.deleteProperty("QBO_ACCESS_TOKEN");
+  props.deleteProperty("QBO_TOKEN_EXPIRY");
+  try { getQBOAccessToken(); SpreadsheetApp.getActiveSpreadsheet().toast("✅ Token setup done!", "Success", 8); }
+  catch(e) { SpreadsheetApp.getActiveSpreadsheet().toast("❌ " + e.message, "Error", 10); }
+}
+
+function testQBOToken() {
+  try { getQBOAccessToken(); SpreadsheetApp.getActiveSpreadsheet().toast("✅ Token OK!", "QBO Auth", 8); }
+  catch(e) { SpreadsheetApp.getActiveSpreadsheet().toast("❌ " + e.message, "Token Error", 10); }
+}
+
+// ============================================================
+// INSTALL TRIGGER
+// ============================================================
+function installQBOTrigger() {
+  ScriptApp.getProjectTriggers().forEach(function(t) {
+    if (t.getHandlerFunction() === "onQBOEdit") ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger("onQBOEdit").forSpreadsheet(SpreadsheetApp.getActive()).onEdit().create();
+  SpreadsheetApp.getActiveSpreadsheet().toast("✅ Trigger installed!", "Done", 8);
+}
+
+// ============================================================
+// ACCOUNT LOOKUP — FIX #1: Now also returns AccountType + AccountSubType
+// Valid types for Payment/BillPayment/Deposit:
+//   AccountType = "Bank" or "Credit Card"
+// ============================================================
+function getAccountIdByName(token, accountName) {
+  var escaped = accountName.replace(/'/g, "''");
+  var queries = [
+    "SELECT Id, Name, FullyQualifiedName, AccountType, AccountSubType FROM Account WHERE FullyQualifiedName = '" + escaped + "'",
+    "SELECT Id, Name, FullyQualifiedName, AccountType, AccountSubType FROM Account WHERE Name = '" + escaped + "'"
+  ];
+  for (var qi = 0; qi < queries.length; qi++) {
+    var url  = QBO_BASE_URL + "/query?query=" + encodeURIComponent(queries[qi]) + "&minorversion=65";
+    var resp = UrlFetchApp.fetch(url, { method:"GET", headers:{"Authorization":"Bearer "+token,"Accept":"application/json"}, muteHttpExceptions:true });
+    if (resp.getResponseCode() === 200) {
+      var data = JSON.parse(resp.getContentText());
+      if (data.QueryResponse && data.QueryResponse.Account && data.QueryResponse.Account.length > 0) {
+        var acct = data.QueryResponse.Account[0];
+        Logger.log("Found account: " + acct.FullyQualifiedName + " ID: " + acct.Id + " Type: " + acct.AccountType);
+        return {
+          value:       acct.Id,
+          name:        acct.FullyQualifiedName || acct.Name,
+          accountType: acct.AccountType || "",       // e.g. "Bank", "Credit Card", "Expense"
+          subType:     acct.AccountSubType || ""
+        };
+      }
+    }
+  }
+  Logger.log("Account not found: " + accountName);
+  return null;
+}
+
+// ============================================================
+// HELPER — Is this account valid for Payment / BillPayment / Deposit?
+// QBO only allows Bank or Credit Card accounts for these txn types
+// ============================================================
+function isBalanceSheetAccount(aRef) {
+  if (!aRef) return false;
+  var t = (aRef.accountType || "").toLowerCase();
+  return t === "bank" || t === "credit card";
+}
+
+// ============================================================
+// ENTITY LOOKUP — searches ALL tables (Vendor + Customer)
+// ============================================================
+function getEntityIdByName(token, entityName) {
+  var escaped   = entityName.replace(/'/g, "''");
+  var firstWord = entityName.split(/[\s'']/)[0].replace(/'/g, "");
+  var tables    = ["Customer", "Vendor"];
+
+  for (var i = 0; i < tables.length; i++) {
+    var queries = [
+      "SELECT Id, DisplayName FROM " + tables[i] + " WHERE DisplayName = '" + escaped + "'",
+      "SELECT Id, DisplayName FROM " + tables[i] + " WHERE FullyQualifiedName = '" + escaped + "'"
+    ];
+    for (var qi = 0; qi < queries.length; qi++) {
+      var url  = QBO_BASE_URL + "/query?query=" + encodeURIComponent(queries[qi]) + "&minorversion=65";
+      var resp = UrlFetchApp.fetch(url, { method:"GET", headers:{"Authorization":"Bearer "+token,"Accept":"application/json"}, muteHttpExceptions:true });
+      if (resp.getResponseCode() === 200) {
+        var data = JSON.parse(resp.getContentText());
+        var key  = tables[i];
+        if (data.QueryResponse && data.QueryResponse[key] && data.QueryResponse[key].length > 0) {
+          var entity = data.QueryResponse[key][0];
+          Logger.log("Found entity (exact): " + entity.DisplayName + " ID: " + entity.Id + " [" + tables[i] + "]");
+          return { value: entity.Id, name: entity.DisplayName };
+        }
+      }
+    }
+  }
+
+  if (firstWord.length > 2) {
+    for (var i = 0; i < tables.length; i++) {
+      var url  = QBO_BASE_URL + "/query?query=" + encodeURIComponent("SELECT Id, DisplayName FROM " + tables[i] + " WHERE DisplayName LIKE '%" + firstWord + "%'") + "&minorversion=65";
+      var resp = UrlFetchApp.fetch(url, { method:"GET", headers:{"Authorization":"Bearer "+token,"Accept":"application/json"}, muteHttpExceptions:true });
+      if (resp.getResponseCode() === 200) {
+        var data = JSON.parse(resp.getContentText());
+        var key  = tables[i];
+        if (data.QueryResponse && data.QueryResponse[key] && data.QueryResponse[key].length > 0) {
+          var results = data.QueryResponse[key];
+          for (var ri = 0; ri < results.length; ri++) {
+            if (results[ri].DisplayName.toLowerCase().indexOf(entityName.toLowerCase().substring(0,5)) !== -1) {
+              Logger.log("Found entity (LIKE): " + results[ri].DisplayName + " ID: " + results[ri].Id + " [" + tables[i] + "]");
+              return { value: results[ri].Id, name: results[ri].DisplayName };
+            }
+          }
+          Logger.log("Found entity (LIKE first): " + results[0].DisplayName + " ID: " + results[0].Id);
+          return { value: results[0].Id, name: results[0].DisplayName };
+        }
+      }
+    }
+  }
+
+  Logger.log("Entity not found: " + entityName);
+  return null;
+}
+
+// ============================================================
+// ON EDIT
+// ============================================================
+function onQBOEdit(e) {
+  try {
+    var sheet = e.range.getSheet();
+    if (sheet.getName() !== DASH_SHEET) return;
+    var row = e.range.getRow();
+    var col = e.range.getColumn();
+    if (row < 9 || col < 2 || col > 6) return;
+    var txnId = String(sheet.getRange(row, 1).getValue()).trim();
+    if (!txnId || isNaN(txnId)) return;
+    var cellValue = e.range.getValue();
+    var updates   = {};
+    if (col === 2) {
+      if (cellValue instanceof Date && !isNaN(cellValue.getTime()))
+        updates.date = Utilities.formatDate(cellValue, Session.getScriptTimeZone(), "yyyy-MM-dd");
+      else if (cellValue) { var p = new Date(cellValue); if (!isNaN(p.getTime())) updates.date = Utilities.formatDate(p, Session.getScriptTimeZone(), "yyyy-MM-dd"); }
+    }
+    else if (col === 3) { updates.description = String(cellValue || ""); }
+    else if (col === 4) { var n = parseFloat(cellValue); if (!isNaN(n)) updates.amount = n; }
+    else if (col === 5) { if (cellValue) updates.payeeName = String(cellValue); }
+    else if (col === 6) { if (cellValue) updates.account   = String(cellValue); }
+    if (Object.keys(updates).length === 0) return;
+    SpreadsheetApp.getActiveSpreadsheet().toast("🔄 Updating QBO Txn #" + txnId + "...", "Syncing", 5);
+    var success = updateQBOTransaction(txnId, getQBOTxnType(txnId), updates);
+    if (success) {
+      SpreadsheetApp.getActiveSpreadsheet().toast("✅ QBO updated! Txn #" + txnId, "Success", 5);
+      e.range.setBackground("#C8E6C9"); Utilities.sleep(600); e.range.setBackground(null);
+    } else {
+      SpreadsheetApp.getActiveSpreadsheet().toast("❌ Failed Txn #" + txnId, "Error", 8);
+      if (e.oldValue !== undefined) e.range.setValue(e.oldValue);
+      e.range.setBackground("#FFCDD2");
+    }
+  } catch(err) { Logger.log("onQBOEdit error: " + err.message); }
+}
+
+// ============================================================
+// GET TXN TYPE
+// ============================================================
+function getQBOTxnType(txnId) {
+  var qboSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(QBO_SHEET);
+  if (!qboSheet) return "Purchase";
+  var data = qboSheet.getDataRange().getValues();
+  var headers = data[0];
+  var txnIdCol = -1, recTypeCol = -1;
+  for (var c = 0; c < headers.length; c++) {
+    var h = String(headers[c]).toLowerCase().trim();
+    if (h === "txn_id" || (h === "" && c === 0)) txnIdCol = c;
+    if (h === "record_type") recTypeCol = c;
+  }
+  for (var r = 1; r < data.length; r++) {
+    if (String(data[r][txnIdCol]).trim() === String(txnId).trim())
+      return recTypeCol !== -1 ? String(data[r][recTypeCol]).trim() || "Purchase" : "Purchase";
+  }
+  return "Purchase";
+}
+
+// ============================================================
+// UPDATE QBO TRANSACTION
+// ============================================================
+function updateQBOTransaction(txnId, txnType, fields) {
+  var token   = getQBOAccessToken();
+  var typeLow = String(txnType).toLowerCase().replace(/\s/g, "");
+
+  var aRef = fields.account   ? getAccountIdByName(token, fields.account)   : null;
+  var pRef = fields.payeeName ? getEntityIdByName(token, fields.payeeName)  : null;
+  Logger.log("aRef: " + JSON.stringify(aRef) + " pRef: " + JSON.stringify(pRef));
+
+  var allTypes = [typeLow,"purchase","deposit","payment","salesreceipt","refundreceipt",
+                  "billpayment","bill","invoice","journalentry","creditmemo","transfer"];
+  var typesToTry = [];
+  allTypes.forEach(function(t) { if (typesToTry.indexOf(t) === -1) typesToTry.push(t); });
+
+  var txnObj = null; var foundType = null;
+  for (var ti = 0; ti < typesToTry.length; ti++) {
+    var tryType = typesToTry[ti];
+    var getResp = UrlFetchApp.fetch(QBO_BASE_URL + "/" + tryType + "/" + txnId + "?minorversion=65", {
+      method:"GET", headers:{"Authorization":"Bearer "+token,"Accept":"application/json"}, muteHttpExceptions:true
+    });
+    if (getResp.getResponseCode() === 200) {
+      var body = JSON.parse(getResp.getContentText());
+      var keys = Object.keys(body).filter(function(k) { return k !== "time"; });
+      if (keys.length > 0) { txnObj = body[keys[0]]; foundType = tryType; Logger.log("Found TxnID " + txnId + " as: " + foundType); break; }
+    }
+  }
+  if (!txnObj) { Logger.log("TxnID " + txnId + " not found."); return false; }
+  typeLow = foundType;
+
+  // ── DEPOSIT ──────────────────────────────────────────────
+  if (typeLow === "deposit") {
+    if (fields.date !== undefined) txnObj.TxnDate = fields.date;
+    if (fields.amount !== undefined) { txnObj.TotalAmt = fields.amount; if(txnObj.Line) txnObj.Line.forEach(function(l){ if(l.Amount!==undefined) l.Amount=fields.amount; }); }
+    if (fields.description !== undefined) { txnObj.PrivateNote = fields.description; if(txnObj.Line) txnObj.Line.forEach(function(l){ l.Description=fields.description; }); }
+    // Deposit: account must be Bank type
+    if (aRef) {
+      if (isBalanceSheetAccount(aRef)) {
+        if(txnObj.Line) txnObj.Line.forEach(function(l){ if(l.DepositLineDetail) l.DepositLineDetail.AccountRef = aRef; });
+      } else {
+        Logger.log("SKIP account for Deposit — not a Bank account: " + aRef.accountType);
+        SpreadsheetApp.getActiveSpreadsheet().toast("⚠️ Txn #"+txnId+": Deposit account must be Checking/Savings. Account skipped.", "Warning", 10);
+      }
+    }
+    if (pRef && txnObj.Line) txnObj.Line.forEach(function(l){ if(l.DepositLineDetail) l.DepositLineDetail.Entity = { value:pRef.value, name:pRef.name, type: l.DepositLineDetail.Entity ? (l.DepositLineDetail.Entity.type||"Vendor") : "Vendor" }; });
+
+  // ── PURCHASE ─────────────────────────────────────────────
+  } else if (typeLow === "purchase") {
+    if (fields.date !== undefined) txnObj.TxnDate = fields.date;
+    if (fields.amount !== undefined) { txnObj.TotalAmt = fields.amount; if(txnObj.Line&&txnObj.Line[0]) txnObj.Line[0].Amount=fields.amount; }
+    if (fields.description !== undefined) { txnObj.PrivateNote=fields.description; if(txnObj.Line&&txnObj.Line[0]) txnObj.Line[0].Description=fields.description; }
+    if (pRef && txnObj.EntityRef) txnObj.EntityRef = pRef;
+    if (aRef && txnObj.Line) txnObj.Line.forEach(function(l){
+      if(l.AccountBasedExpenseLineDetail) l.AccountBasedExpenseLineDetail.AccountRef = aRef;
+      if(l.ItemBasedExpenseLineDetail)    l.ItemBasedExpenseLineDetail.ItemRef        = aRef;
+    });
+
+  // ── PAYMENT — FIX #2 + FIX #3 ───────────────────────────
+  // FIX #2: Removed old condition `if(txnObj.DepositToAccountRef)`
+  //         Now ALWAYS sets DepositToAccountRef when aRef is provided
+  // FIX #3: Validates account type — only Bank/Credit Card allowed
+  } else if (typeLow === "payment") {
+    if (fields.date !== undefined) txnObj.TxnDate = fields.date;
+    if (fields.amount !== undefined) txnObj.TotalAmt = fields.amount;
+    if (fields.description !== undefined) txnObj.PrivateNote = fields.description;
+    // Update customer (payee)
+    if (pRef) {
+      txnObj.CustomerRef = { value: pRef.value, name: pRef.name };
+    }
+    // Update deposit account — ONLY if Bank or Credit Card
+    if (aRef) {
+      if (isBalanceSheetAccount(aRef)) {
+        // Always set — even if DepositToAccountRef didn't exist before
+        txnObj.DepositToAccountRef = { value: aRef.value, name: aRef.name };
+        Logger.log("Payment DepositToAccountRef set to: " + aRef.name + " (" + aRef.accountType + ")");
+      } else {
+        // Wrong account type — warn and skip (don't fail entire update)
+        Logger.log("SKIP account for Payment — invalid type: " + aRef.accountType + " (" + aRef.name + ")");
+        SpreadsheetApp.getActiveSpreadsheet().toast(
+          "⚠️ Txn #"+txnId+": Payment account must be Checking/Savings/Credit Card.\n" +
+          "'" + aRef.name + "' is type '" + aRef.accountType + "' — account skipped, payee updated.",
+          "Account Warning", 12
+        );
+      }
+    }
+    // Remove Line — avoids "TxnID Cannot Be Linked" error
+    delete txnObj.Line;
+
+  // ── SALES RECEIPT ────────────────────────────────────────
+  } else if (typeLow === "salesreceipt") {
+    if (fields.date !== undefined) txnObj.TxnDate = fields.date;
+    if (fields.amount !== undefined) { txnObj.TotalAmt=fields.amount; if(txnObj.Line&&txnObj.Line[0]) txnObj.Line[0].Amount=fields.amount; }
+    if (fields.description !== undefined) { txnObj.PrivateNote=fields.description; if(txnObj.Line&&txnObj.Line[0]) txnObj.Line[0].Description=fields.description; }
+    if (pRef && txnObj.CustomerRef) txnObj.CustomerRef = pRef;
+    if (aRef) {
+      if (isBalanceSheetAccount(aRef)) {
+        txnObj.DepositToAccountRef = aRef;
+      } else {
+        Logger.log("SKIP account for SalesReceipt — not Bank/CC: " + aRef.accountType);
+        SpreadsheetApp.getActiveSpreadsheet().toast("⚠️ Txn #"+txnId+": SalesReceipt deposit account must be Bank/CC. Skipped.", "Warning", 10);
+      }
+    }
+
+  // ── BILL PAYMENT ─────────────────────────────────────────
+  } else if (typeLow === "billpayment") {
+    if (fields.date !== undefined) txnObj.TxnDate = fields.date;
+    if (fields.amount !== undefined) txnObj.TotalAmt = fields.amount;
+    if (fields.description !== undefined) txnObj.PrivateNote = fields.description;
+    if (pRef && pRef.value) txnObj.VendorRef = pRef;
+    if (!txnObj.VendorRef) { Logger.log("BillPayment VendorRef missing"); return false; }
+    if (aRef) {
+      if (isBalanceSheetAccount(aRef)) {
+        if(txnObj.CheckPayment&&txnObj.CheckPayment.BankAccountRef)       txnObj.CheckPayment.BankAccountRef=aRef;
+        if(txnObj.CreditCardPayment&&txnObj.CreditCardPayment.CCAccountRef) txnObj.CreditCardPayment.CCAccountRef=aRef;
+      } else {
+        Logger.log("SKIP account for BillPayment — not Bank/CC: " + aRef.accountType);
+        SpreadsheetApp.getActiveSpreadsheet().toast("⚠️ Txn #"+txnId+": BillPayment account must be Bank/CC. Skipped.", "Warning", 10);
+      }
+    }
+
+  // ── BILL ─────────────────────────────────────────────────
+  } else if (typeLow === "bill") {
+    if (fields.date !== undefined) txnObj.TxnDate = fields.date;
+    if (fields.amount !== undefined) { txnObj.TotalAmt=fields.amount; if(txnObj.Line&&txnObj.Line[0]) txnObj.Line[0].Amount=fields.amount; }
+    if (fields.description !== undefined) txnObj.PrivateNote = fields.description;
+    if (pRef && txnObj.VendorRef) txnObj.VendorRef = pRef;
+    if (aRef && txnObj.Line) txnObj.Line.forEach(function(l){ if(l.AccountBasedExpenseLineDetail) l.AccountBasedExpenseLineDetail.AccountRef=aRef; });
+
+  // ── INVOICE ──────────────────────────────────────────────
+  } else if (typeLow === "invoice") {
+    if (fields.date !== undefined) txnObj.TxnDate = fields.date;
+    if (fields.amount !== undefined) { txnObj.TotalAmt=fields.amount; if(txnObj.Line&&txnObj.Line[0]) txnObj.Line[0].Amount=fields.amount; }
+    if (fields.description !== undefined) txnObj.PrivateNote = fields.description;
+    if (pRef && txnObj.CustomerRef) txnObj.CustomerRef = pRef;
+    if (aRef && txnObj.Line) txnObj.Line.forEach(function(l){ if(l.SalesItemLineDetail) l.SalesItemLineDetail.ItemRef=aRef; });
+
+  // ── JOURNAL ENTRY ────────────────────────────────────────
+  } else if (typeLow === "journalentry") {
+    if (fields.date !== undefined) txnObj.TxnDate = fields.date;
+    if (fields.description !== undefined) txnObj.PrivateNote = fields.description;
+    if (aRef && txnObj.Line) txnObj.Line.forEach(function(l){ if(l.JournalEntryLineDetail) l.JournalEntryLineDetail.AccountRef=aRef; });
+
+  // ── REFUND RECEIPT ────────────────────────────────────────
+  } else if (typeLow === "refundreceipt") {
+    if (fields.date !== undefined) txnObj.TxnDate = fields.date;
+    if (fields.amount !== undefined) {
+      txnObj.TotalAmt = fields.amount;
+      if (txnObj.Line) txnObj.Line.forEach(function(l){ if(l.SalesItemLineDetail){ var qty=l.SalesItemLineDetail.Qty||1; l.SalesItemLineDetail.UnitPrice=fields.amount/qty; l.Amount=fields.amount; } });
+    }
+    if (fields.description !== undefined) { txnObj.PrivateNote=fields.description; if(txnObj.Line) txnObj.Line.forEach(function(l){ l.Description=fields.description; }); }
+    if (pRef) txnObj.CustomerRef = pRef;
+    if (aRef) {
+      if (isBalanceSheetAccount(aRef)) {
+        txnObj.DepositToAccountRef = aRef;
+      } else {
+        Logger.log("SKIP account for RefundReceipt — not Bank/CC: " + aRef.accountType);
+      }
+    }
+
+  // ── CREDIT MEMO ──────────────────────────────────────────
+  } else if (typeLow === "creditmemo") {
+    if (fields.date !== undefined) txnObj.TxnDate = fields.date;
+    if (fields.amount !== undefined) { txnObj.TotalAmt=fields.amount; if(txnObj.Line&&txnObj.Line[0]) txnObj.Line[0].Amount=fields.amount; }
+    if (fields.description !== undefined) txnObj.PrivateNote = fields.description;
+    if (pRef && txnObj.CustomerRef) txnObj.CustomerRef = pRef;
+    if (aRef && txnObj.Line) txnObj.Line.forEach(function(l){ if(l.SalesItemLineDetail) l.SalesItemLineDetail.ItemRef=aRef; });
+
+  // ── GENERIC FALLBACK ─────────────────────────────────────
+  } else {
+    if (fields.date !== undefined) txnObj.TxnDate = fields.date;
+    if (fields.amount !== undefined) { txnObj.TotalAmt=fields.amount; if(txnObj.Line&&txnObj.Line[0]) txnObj.Line[0].Amount=fields.amount; }
+    if (fields.description !== undefined) { txnObj.PrivateNote=fields.description; if(txnObj.Line&&txnObj.Line[0]) txnObj.Line[0].Description=fields.description; }
+    if (pRef) { if(txnObj.EntityRef) txnObj.EntityRef=pRef; if(txnObj.VendorRef) txnObj.VendorRef=pRef; if(txnObj.CustomerRef) txnObj.CustomerRef=pRef; }
+    if (aRef && txnObj.Line) txnObj.Line.forEach(function(l){
+      if(l.AccountBasedExpenseLineDetail) l.AccountBasedExpenseLineDetail.AccountRef=aRef;
+      if(l.DepositLineDetail)             l.DepositLineDetail.AccountRef=aRef;
+      if(l.JournalEntryLineDetail)        l.JournalEntryLineDetail.AccountRef=aRef;
+    });
+  }
+
+  // POST to QBO
+  var postResp = UrlFetchApp.fetch(QBO_BASE_URL + "/" + typeLow + "?minorversion=65", {
+    method:"POST",
+    headers:{"Authorization":"Bearer "+token,"Accept":"application/json","Content-Type":"application/json"},
+    payload: JSON.stringify(txnObj),
+    muteHttpExceptions: true
+  });
+
+  if (postResp.getResponseCode() === 200) {
+    Logger.log("✅ QBO updated: " + typeLow + " #" + txnId);
+    return true;
+  }
+
+  var errText = postResp.getContentText();
+  Logger.log("POST failed " + postResp.getResponseCode() + ": " + errText.substring(0,400));
+  if (errText.indexOf("Invalid account type") !== -1)
+    SpreadsheetApp.getActiveSpreadsheet().toast("❌ Txn #"+txnId+": Invalid account! Use Checking/Savings/CC for Payment/BillPayment/Deposit.", "Account Error", 10);
+  else if (errText.indexOf("Object Not Found") !== -1)
+    SpreadsheetApp.getActiveSpreadsheet().toast("❌ Txn #"+txnId+": Payee/Account inactive in QBO.", "Inactive Error", 10);
+  else if (errText.indexOf("balance sheet") !== -1)
+    SpreadsheetApp.getActiveSpreadsheet().toast("❌ Txn #"+txnId+": Transfer needs bank accounts only.", "Transfer Error", 10);
+  else if (errText.indexOf("bank account for this deposit") !== -1)
+    SpreadsheetApp.getActiveSpreadsheet().toast("❌ Txn #"+txnId+": Deposit needs Checking/Savings only.", "Deposit Error", 10);
+  return false;
+}
+
+// ============================================================
+// DEBUG — See raw QBO transaction JSON
+// ============================================================
+function debugTransaction() {
+  var txnId   = "61";
+  var txnType = "payment";
+  var token   = getQBOAccessToken();
+  var url     = QBO_BASE_URL + "/" + txnType + "/" + txnId + "?minorversion=65";
+  var resp    = UrlFetchApp.fetch(url, { method:"GET", headers:{"Authorization":"Bearer "+token,"Accept":"application/json"}, muteHttpExceptions:true });
+  Logger.log(resp.getContentText());
+  SpreadsheetApp.getActiveSpreadsheet().toast("Check Execution Logs!", "Debug", 10);
+}
